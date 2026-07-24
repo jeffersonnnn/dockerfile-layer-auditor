@@ -1,113 +1,110 @@
-"""Audit rules that detect Dockerfile layer ordering mistakes.
+"""Cache-busting rules applied to parsed Dockerfile instructions.
 
-Each rule receives the parsed instructions of a Dockerfile and yields
-:class:`Finding` objects. Rules are stage-aware: state resets at every
-``FROM`` so multi-stage builds are evaluated independently.
+Rules are plain functions registered with the ``@rule`` decorator. Each
+receives the full instruction list and yields ``Finding`` objects, which
+keeps individual checks independent and makes adding new ones trivial.
 """
 
 from __future__ import annotations
 
-import json
-import re
-import shlex
 from dataclasses import dataclass
-from typing import Callable, Iterable, Iterator, List, Optional, Tuple
+from enum import Enum
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from .parser import Instruction
 
-ERROR = "error"
-WARNING = "warning"
+
+class Severity(str, Enum):
+    WARNING = "warning"
+    ERROR = "error"
+
+    @property
+    def penalty(self) -> int:
+        return 15 if self is Severity.ERROR else 5
 
 
 @dataclass(frozen=True)
 class Finding:
-    """A single problem detected in a Dockerfile."""
-
     rule_id: str
-    severity: str
-    line: int
+    lineno: int
+    severity: Severity
     message: str
     suggestion: str = ""
 
 
+RuleFunc = Callable[[List[Instruction]], Iterable[Finding]]
+RULES: Dict[str, RuleFunc] = {}
+
+
+def rule(rule_id: str) -> Callable[[RuleFunc], RuleFunc]:
+    """Register a rule function under the given identifier."""
+
+    def decorator(func: RuleFunc) -> RuleFunc:
+        if rule_id in RULES:
+            raise ValueError(f"duplicate rule id: {rule_id}")
+        RULES[rule_id] = func
+        return func
+
+    return decorator
+
+
 # ---------------------------------------------------------------------------
-# Helpers
+# Shell helpers
 # ---------------------------------------------------------------------------
 
-_INSTALL_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
-    ("pip", re.compile(r"\b(?:pip3?|python3?\s+-m\s+pip)\s+install\b")),
-    ("pip", re.compile(r"\b(?:poetry|pipenv)\s+install\b")),
-    ("npm", re.compile(r"\bnpm\s+(?:install|ci|i)\b")),
-    ("npm", re.compile(r"\b(?:yarn|pnpm)\s+install\b")),
-    ("apt", re.compile(r"\bapt(?:-get)?\s+(?:-\S+\s+)*install\b")),
-)
+BROAD_SOURCES = {".", "./", "*", "./*"}
 
-_LOCKFILE_HINTS = {
-    "pip": "requirements.txt (or pyproject.toml/poetry.lock)",
-    "npm": "package.json and package-lock.json (or yarn.lock)",
-    "apt": "only the files needed by the install step",
+LOCKFILE_HINTS = {
+    "pip": "COPY requirements.txt ./ (or pyproject.toml / poetry.lock)",
+    "npm": "COPY package.json package-lock.json ./ (or yarn.lock / pnpm-lock.yaml)",
+    "apt": "move system package installation above the COPY",
 }
 
-_APT_UPDATE_RE = re.compile(r"\bapt(?:-get)?\s+(?:-\S+\s+)*update\b")
-_APT_INSTALL_RE = re.compile(r"\bapt(?:-get)?\s+(?:-\S+\s+)*install\b")
-_APT_CLEANUP_RE = re.compile(r"rm\s+(?:-\S+\s+)*/var/lib/apt/lists")
-_CACHE_MOUNT_RE = re.compile(r"--mount=\S*type=cache\S*/var/(?:cache|lib)/apt")
 
-_BROAD_SOURCES = {".", "./", "*", "./*", "/"}
-
-
-def _split_copy_args(arguments: str) -> Tuple[List[str], List[str]]:
-    """Return (flags, paths) for a COPY/ADD instruction."""
-    flags: List[str] = []
-    rest = arguments.strip()
-
-    while rest.startswith("--"):
-        flag, _, rest = rest.partition(" ")
-        flags.append(flag)
-        rest = rest.strip()
-
-    if rest.startswith("["):
-        try:
-            paths = [str(p) for p in json.loads(rest)]
-            return flags, paths
-        except ValueError:
-            pass
-
-    try:
-        paths = shlex.split(rest)
-    except ValueError:
-        paths = rest.split()
-    return flags, paths
+def _commands(args: str) -> List[List[str]]:
+    """Split a RUN body into tokenised shell commands."""
+    normalised = args
+    for sep in ("||", ";"):
+        normalised = normalised.replace(sep, "&&")
+    return [cmd.split() for cmd in normalised.split("&&") if cmd.strip()]
 
 
-def _is_broad_copy(instruction: Instruction) -> bool:
-    flags, paths = _split_copy_args(instruction.arguments)
-    if any(flag.startswith("--from") for flag in flags):
+def _package_manager(tokens: Sequence[str]) -> Optional[str]:
+    """Return the package manager an install command uses, if any."""
+    if not tokens:
+        return None
+    head = tokens[0]
+    rest = tokens[1:]
+    if head in ("pip", "pip3") and "install" in rest:
+        return "pip"
+    if head.startswith("python") and rest[:2] == ["-m", "pip"] and "install" in rest:
+        return "pip"
+    if head in ("npm", "pnpm") and rest and rest[0] in ("install", "i", "ci"):
+        return "npm"
+    if head == "yarn" and (not rest or rest[0] in ("install", "--frozen-lockfile")):
+        return "npm"
+    if head in ("apt-get", "apt") and "install" in rest:
+        return "apt"
+    return None
+
+
+def _is_apt(tokens: Sequence[str], action: str) -> bool:
+    return bool(tokens) and tokens[0] in ("apt-get", "apt") and action in tokens[1:]
+
+
+def _copy_sources(args: str) -> List[str]:
+    """Return the source paths of a COPY/ADD, ignoring flags and dest."""
+    cleaned = args
+    for char in "[],\"":
+        cleaned = cleaned.replace(char, " ")
+    tokens = [tok for tok in cleaned.split() if not tok.startswith("--")]
+    return tokens[:-1]
+
+
+def _is_broad_copy(inst: Instruction) -> bool:
+    if not inst.is_copy or "--from" in inst.args:
         return False
-    if len(paths) < 2:
-        return False
-    sources = paths[:-1]
-    return any(src in _BROAD_SOURCES or src.endswith("/") for src in sources)
-
-
-def _detect_installers(command: str) -> List[str]:
-    found: List[str] = []
-    for name, pattern in _INSTALL_PATTERNS:
-        if pattern.search(command) and name not in found:
-            found.append(name)
-    return found
-
-
-def _stages(instructions: Iterable[Instruction]) -> Iterator[List[Instruction]]:
-    """Split instructions into build stages separated by FROM."""
-    current: List[Instruction] = []
-    for instruction in instructions:
-        if instruction.keyword == "FROM" and current:
-            yield current
-            current = []
-        current.append(instruction)
-    if current:
-        yield current
+    return any(src in BROAD_SOURCES for src in _copy_sources(inst.args))
 
 
 # ---------------------------------------------------------------------------
@@ -115,112 +112,104 @@ def _stages(instructions: Iterable[Instruction]) -> Iterator[List[Instruction]]:
 # ---------------------------------------------------------------------------
 
 
-def check_broad_copy_before_install(
-    instructions: List[Instruction],
-) -> Iterator[Finding]:
-    """DLA001: broad COPY/ADD placed before a dependency install."""
-    for stage in _stages(instructions):
-        broad_copy: Optional[Instruction] = None
-        reported = set()
-        for instruction in stage:
-            if instruction.keyword in ("COPY", "ADD"):
-                if broad_copy is None and _is_broad_copy(instruction):
-                    broad_copy = instruction
-                continue
-            if instruction.keyword != "RUN" or broad_copy is None:
-                continue
-            for installer in _detect_installers(instruction.arguments):
-                if installer in reported:
-                    continue
-                reported.add(installer)
-                yield Finding(
-                    rule_id="DLA001",
-                    severity=ERROR,
-                    line=broad_copy.line,
-                    message=(
-                        f"'{broad_copy.keyword} {broad_copy.arguments}' copies the "
-                        f"whole build context before the {installer} install on "
-                        f"line {instruction.line}; any source change will "
-                        f"invalidate the dependency layer"
-                    ),
-                    suggestion=(
-                        f"Copy {_LOCKFILE_HINTS[installer]} first, run the "
-                        f"install, then copy the rest of the source"
-                    ),
-                )
-
-
-def check_split_apt_update(instructions: List[Instruction]) -> Iterator[Finding]:
-    """DLA002: apt-get update and apt-get install in separate layers."""
-    for stage in _stages(instructions):
-        pending_update: Optional[Instruction] = None
-        for instruction in stage:
-            if instruction.keyword != "RUN":
-                continue
-            command = instruction.arguments
-            has_update = bool(_APT_UPDATE_RE.search(command))
-            has_install = bool(_APT_INSTALL_RE.search(command))
-
-            if has_update and not has_install:
-                pending_update = instruction
-                continue
-
-            if has_install and not has_update and pending_update is not None:
-                yield Finding(
-                    rule_id="DLA002",
-                    severity=ERROR,
-                    line=instruction.line,
-                    message=(
-                        f"apt-get install runs in a separate layer from "
-                        f"apt-get update on line {pending_update.line}; the "
-                        f"cached update layer can serve stale package lists"
-                    ),
-                    suggestion=(
-                        "Combine them: RUN apt-get update && "
-                        "apt-get install -y --no-install-recommends ..."
-                    ),
-                )
-                pending_update = None
-
-
-def check_missing_apt_cleanup(
-    instructions: List[Instruction],
-) -> Iterator[Finding]:
-    """DLA003: apt-get install without cleaning /var/lib/apt/lists."""
-    for instruction in instructions:
-        if instruction.keyword != "RUN":
+@rule("DLA001")
+def broad_copy_before_install(instructions: List[Instruction]) -> Iterable[Finding]:
+    """COPY . before a dependency install invalidates the install layer."""
+    broad_copy: Dict[int, Instruction] = {}
+    reported = set()
+    for inst in instructions:
+        if _is_broad_copy(inst):
+            broad_copy.setdefault(inst.stage, inst)
             continue
-        command = instruction.arguments
-        if not _APT_INSTALL_RE.search(command):
+        if not inst.is_run or inst.stage not in broad_copy:
             continue
-        if _APT_CLEANUP_RE.search(command) or _CACHE_MOUNT_RE.search(command):
+        copy_inst = broad_copy[inst.stage]
+        for tokens in _commands(inst.args):
+            manager = _package_manager(tokens)
+            key = (copy_inst.lineno, manager)
+            if manager is None or key in reported:
+                continue
+            reported.add(key)
+            yield Finding(
+                rule_id="DLA001",
+                lineno=copy_inst.lineno,
+                severity=Severity.ERROR,
+                message=(
+                    f"broad {copy_inst.keyword} precedes {manager} install "
+                    f"on line {inst.lineno}; any source change busts the cache"
+                ),
+                suggestion=LOCKFILE_HINTS[manager],
+            )
+
+
+@rule("DLA002")
+def apt_update_split(instructions: List[Instruction]) -> Iterable[Finding]:
+    """apt-get update in its own layer leaves a stale package index."""
+    for inst in instructions:
+        if not inst.is_run:
+            continue
+        commands = _commands(inst.args)
+        has_update = any(_is_apt(cmd, "update") for cmd in commands)
+        has_install = any(_is_apt(cmd, "install") for cmd in commands)
+        if has_update and not has_install:
+            yield Finding(
+                rule_id="DLA002",
+                lineno=inst.lineno,
+                severity=Severity.ERROR,
+                message="apt-get update runs in a separate layer from apt-get install",
+                suggestion="combine as: RUN apt-get update && apt-get install -y ...",
+            )
+        elif has_install and not has_update:
+            yield Finding(
+                rule_id="DLA002",
+                lineno=inst.lineno,
+                severity=Severity.WARNING,
+                message="apt-get install without apt-get update in the same layer",
+                suggestion="prefix the install with apt-get update &&",
+            )
+
+
+@rule("DLA003")
+def apt_missing_cleanup(instructions: List[Instruction]) -> Iterable[Finding]:
+    """apt lists left behind bloat the layer."""
+    for inst in instructions:
+        if not inst.is_run:
+            continue
+        commands = _commands(inst.args)
+        if not any(_is_apt(cmd, "install") for cmd in commands):
+            continue
+        if "/var/lib/apt/lists" in inst.args:
             continue
         yield Finding(
             rule_id="DLA003",
-            severity=WARNING,
-            line=instruction.line,
-            message=(
-                "apt-get install does not remove /var/lib/apt/lists in the "
-                "same layer, bloating the image"
-            ),
-            suggestion="Append '&& rm -rf /var/lib/apt/lists/*' to this RUN",
+            lineno=inst.lineno,
+            severity=Severity.WARNING,
+            message="apt-get install does not clean up /var/lib/apt/lists",
+            suggestion="append: && rm -rf /var/lib/apt/lists/*",
         )
 
 
-Rule = Callable[[List[Instruction]], Iterable[Finding]]
-
-RULES: Tuple[Rule, ...] = (
-    check_broad_copy_before_install,
-    check_split_apt_update,
-    check_missing_apt_cleanup,
-)
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
 
 
 def run_rules(
-    instructions: List[Instruction], rules: Iterable[Rule] = RULES
+    instructions: List[Instruction],
+    enabled: Optional[Iterable[str]] = None,
 ) -> List[Finding]:
-    """Run every rule and return findings ordered by line number."""
+    """Run registered rules and return findings sorted by line number."""
+    selected = set(enabled) if enabled is not None else set(RULES)
+    unknown = selected - set(RULES)
+    if unknown:
+        raise KeyError(f"unknown rule(s): {', '.join(sorted(unknown))}")
     findings: List[Finding] = []
-    for rule in rules:
-        findings.extend(rule(instructions))
-    return sorted(findings, key=lambda f: (f.line, f.rule_id))
+    for rule_id in sorted(selected):
+        findings.extend(RULES[rule_id](instructions))
+    return sorted(findings, key=lambda f: (f.lineno, f.rule_id))
+
+
+def cache_score(findings: Iterable[Finding]) -> int:
+    """Compute a 0-100 cache-efficiency score from findings."""
+    penalty = sum(finding.severity.penalty for finding in findings)
+    return max(0, 100 - penalty)

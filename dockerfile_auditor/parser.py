@@ -1,91 +1,75 @@
 """Parse Dockerfiles into a flat list of instructions.
 
-The parser understands enough of the Dockerfile grammar to support layer
-auditing: parser directives (``# escape=``), comments, blank lines and
-line continuations. Each logical instruction keeps the line range it came
-from so the report can point at the exact location.
+The parser is deliberately small. It joins line continuations, skips
+comments and blank lines, and records the original line number and build
+stage of every instruction so that rules can report precise locations.
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Union
+from typing import Iterator, List, Tuple, Union
 
-_DIRECTIVE_RE = re.compile(r"^#\s*([A-Za-z_]+)\s*=\s*(\S+)\s*$")
-_VALID_ESCAPES = ("\\", "`")
+CONTINUATION = "\\"
 
 
 @dataclass(frozen=True)
 class Instruction:
-    """A single logical Dockerfile instruction."""
+    """A single logical Dockerfile instruction with its source location."""
 
-    line: int
-    end_line: int
+    lineno: int
     keyword: str
-    arguments: str
-    raw: str
+    args: str
+    stage: int = 0
 
-    def __str__(self) -> str:
-        return f"{self.keyword} {self.arguments}".strip()
+    @property
+    def is_run(self) -> bool:
+        return self.keyword == "RUN"
+
+    @property
+    def is_copy(self) -> bool:
+        return self.keyword in ("COPY", "ADD")
 
 
-def _build_instruction(parts: List[str], start: int, end: int) -> Instruction:
-    joined = " ".join(part for part in parts if part)
-    pieces = joined.split(None, 1)
-    keyword = pieces[0].upper() if pieces else ""
-    arguments = pieces[1].strip() if len(pieces) > 1 else ""
-    return Instruction(
-        line=start,
-        end_line=end,
-        keyword=keyword,
-        arguments=arguments,
-        raw=joined,
-    )
+def _logical_lines(text: str) -> Iterator[Tuple[int, str]]:
+    """Yield (starting line number, joined line) pairs."""
+    buffer: List[str] = []
+    start = 0
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            # Comments and blank lines are ignored, even mid-continuation.
+            continue
+        if not buffer:
+            start = lineno
+        if stripped.endswith(CONTINUATION):
+            buffer.append(stripped[:-1].strip())
+            continue
+        buffer.append(stripped)
+        yield start, " ".join(part for part in buffer if part)
+        buffer = []
+    if buffer:
+        yield start, " ".join(part for part in buffer if part)
 
 
 def parse_dockerfile(text: str) -> List[Instruction]:
-    """Parse Dockerfile source text into a list of :class:`Instruction`."""
-    escape = "\\"
+    """Parse Dockerfile source text into instructions."""
     instructions: List[Instruction] = []
-    buffer: List[str] = []
-    start_line = None
-    in_directives = True
-    lines = text.splitlines()
-
-    for lineno, line in enumerate(lines, start=1):
-        stripped = line.strip()
-
-        if in_directives:
-            match = _DIRECTIVE_RE.match(stripped)
-            if match:
-                name, value = match.group(1).lower(), match.group(2)
-                if name == "escape" and value in _VALID_ESCAPES:
-                    escape = value
-                continue
-            if stripped:
-                in_directives = False
-
-        # Comments and blank lines are ignored, even inside continuations.
-        if not stripped or stripped.startswith("#"):
-            continue
-
-        if start_line is None:
-            start_line = lineno
-
-        if stripped.endswith(escape):
-            buffer.append(stripped[: -len(escape)].rstrip())
-            continue
-
-        buffer.append(stripped)
-        instructions.append(_build_instruction(buffer, start_line, lineno))
-        buffer = []
-        start_line = None
-
-    if buffer and start_line is not None:
-        instructions.append(_build_instruction(buffer, start_line, len(lines)))
-
+    stage = -1
+    for lineno, line in _logical_lines(text):
+        keyword, _, args = line.partition(" ")
+        keyword = keyword.upper()
+        if keyword == "FROM":
+            stage += 1
+        instructions.append(
+            Instruction(
+                lineno=lineno,
+                keyword=keyword,
+                args=args.strip(),
+                stage=max(stage, 0),
+            )
+        )
     return instructions
 
 
